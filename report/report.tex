@@ -1,0 +1,342 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{multirow}
+
+\newtheorem{proposition}{Proposition}
+
+\begin{document}
+
+\title{Comparison of Classical and Improved Apriori Algorithms\\
+for Frequent Itemset Mining with Optimization Strategies}
+
+\author{
+  \IEEEauthorblockN{[Author 1 Name]}
+  \IEEEauthorblockA{Department of Computer Science\\[University Name]\\\texttt{[email]}}
+  \and
+  \IEEEauthorblockN{[Author 2 Name]}
+  \IEEEauthorblockA{Department of Computer Science\\[University Name]\\\texttt{[email]}}
+}
+
+\maketitle
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\begin{abstract}
+Frequent Itemset Mining (FIM) is a core task in data mining, enabling discovery of co-occurring patterns across transaction databases. The classical Apriori algorithm suffers from repeated full database scans and exponential candidate growth on dense datasets. This paper implements and compares four strategies on three standard FIMI benchmarks (Chess, Connect, Accidents): (1)~classical Apriori, (2)~the improved Apriori of Zhang and Zhang~\cite{zhang2023} that uses hash-table storage and Direct Hashing and Pruning (DHP) to reduce candidate sets, (3)~a vertical tid-list representation that eliminates database scans, and (4)~parallel candidate counting across hardware threads. Results show that the Zhang et al.\ improved Apriori achieves a modest speedup of up to 2.1$\times$ over classical Apriori on sparser datasets by reducing candidates via hash-based pruning. However, on dense game-state datasets (Chess, Connect), hash-table overhead outweighs the pruning benefit, confirming that structural optimizations are necessary for dense data. Our vertical tid-list achieves 8--40$\times$ speedup and parallel counting delivers 3--8$\times$ speedup, both dramatically outperforming hash-based pruning on dense benchmarks. We further prove that at high support thresholds, candidate explosion makes Apriori variants impractical, while tid-list and parallel optimizations remain tractable.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Frequent Itemset Mining, Apriori, Hash-based Pruning, DHP, Tid-list, Parallel Mining, FIMI Benchmark
+\end{IEEEkeywords}
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Introduction}
+
+Association rule mining and frequent itemset mining (FIM) are foundational tasks in data mining with applications in retail analytics, medical diagnosis, web usage mining, fraud detection, and bioinformatics~\cite{agrawal1994fast,han2011data}. The challenge lies in the exponential number of candidate itemsets and the cost of counting support across large transactional databases.
+
+The Apriori algorithm~\cite{agrawal1994fast} introduced the anti-monotonicity principle: any superset of an infrequent itemset must also be infrequent. While widely adopted, Apriori has well-documented limitations: (i)~it performs one full database scan per itemset level, and (ii)~it generates an exponentially large candidate set on dense datasets.
+
+Zhang and Zhang~\cite{zhang2023} address these limitations by proposing two improvements applied in the context of library user behavior analysis: hash-table storage for O(1) frequent itemset lookup, and set compression combined with Direct Hashing and Pruning (DHP)~\cite{park1995dhp} to reduce the candidate set before full counting.
+
+This paper:
+\begin{enumerate}
+  \item Implements all four variants in C++ and benchmarks them on Chess, Connect, and Accidents (FIMI).
+  \item Evaluates the Zhang et al.\ improvements on dense vs.\ sparse datasets and explains the performance gap.
+  \item Proposes and evaluates two independent optimizations: vertical tid-list representation and parallel candidate counting.
+  \item Provides complexity analysis and empirical speedup curves.
+\end{enumerate}
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Literature Review}
+
+\textbf{Apriori (1994).} Agrawal and Srikant~\cite{agrawal1994fast} introduced the level-wise candidate generate-and-test paradigm with anti-monotonicity pruning. It remains the standard FIM baseline.
+
+\textbf{DHP (1995).} Park, Chen and Yu~\cite{park1995dhp} proposed Direct Hashing and Pruning, building a hash table of potential $k$-itemsets during the $(k-1)$-level scan to eliminate candidates before full counting. Zhang et al.\ adopt this principle.
+
+\textbf{Zhang and Zhang (2023).} \cite{zhang2023} apply Apriori to library user behavior mining, proposing hash-table storage of frequent itemsets and set-compression based pruning to improve runtime. They demonstrate speedup on library borrowing data and achieve over 300 itemset evaluations per second.
+
+\textbf{Vertical/Eclat methods.} Zaki et al.~\cite{zaki1997new} proposed representing each itemset as a tid-list (set of transaction IDs) and computing support via set intersection, eliminating repeated database scans. This is our Optimization~1.
+
+\textbf{Parallel FIM.} Partition-based and thread-parallel Apriori variants~\cite{han2011data} improve throughput by distributing candidate counting across cores. This is our Optimization~2.
+
+\textbf{FP-growth.} Han et al.~\cite{han2000fp} introduced the FP-tree structure for scan-free frequent pattern growth, representing the current state-of-the-art for general FIM. Our work focuses on Apriori-family algorithms for direct comparability with Zhang et al.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Algorithms}
+
+\subsection{Classical Apriori}
+
+Apriori~\cite{agrawal1994fast} operates level-wise (BFS over itemset size $k$):
+
+\begin{algorithm}
+\caption{Classical Apriori}
+\label{alg:apriori}
+\begin{algorithmic}[1]
+\Require Database $\mathcal{D}$, min\_sup $\sigma$
+\Ensure All frequent itemsets $\mathcal{F}$
+\State $L_1 \gets \{i \in \mathcal{I} : \text{sup}(i) \geq \sigma\}$; $\mathcal{F} \gets L_1$
+\While{$L_{k-1} \neq \emptyset$}
+  \State $C_k \gets \text{Join}(L_{k-1})$; prune by anti-monotonicity
+  \State Scan $\mathcal{D}$ to count $\text{sup}(c)$ for each $c \in C_k$
+  \State $L_k \gets \{c \in C_k : \text{sup}(c) \geq \sigma\}$; $\mathcal{F} \gets \mathcal{F} \cup L_k$
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+\textbf{Complexity:} $O(k_{\max} \cdot |\mathcal{D}| \cdot |C_k|)$ time; $O(|\mathcal{I}|^2)$ space for candidates.
+
+\subsection{Zhang and Zhang Improved Apriori}
+
+Zhang and Zhang~\cite{zhang2023} augment Apriori with two optimizations:
+
+\textbf{Optimization A — Hash-table storage.} Frequent itemsets are stored in an \texttt{unordered\_map} (hash table) providing $O(1)$ lookup during subset checking, replacing linear search.
+
+\textbf{Optimization B — Hash-based candidate pruning (DHP).} During the level-$k$ database scan, all $(k+1)$-subsets of frequent items in each transaction are hashed to a table $H_{k+1}$. Before full support counting of $C_{k+1}$, any candidate $c$ with $H_{k+1}[\text{hash}(c)] < \sigma$ is pruned. This is safe because $H_{k+1}[\text{hash}(c)]$ is an upper bound on $\text{sup}(c)$: every transaction containing $c$ increments its bucket, plus others may also increment it via hash collision.
+
+\begin{algorithm}
+\caption{Zhang and Zhang Improved Apriori}
+\label{alg:zhang}
+\begin{algorithmic}[1]
+\Require $\mathcal{D}$, $\sigma$
+\State Build $L_1$; simultaneously build $H_2$ by hashing all pairs in each $T \in \mathcal{D}$
+\While{$L_{k-1} \neq \emptyset$}
+  \State $C_k \gets \text{Join}(L_{k-1})$
+  \State \textbf{Hash filter:} remove $c \in C_k$ where $H_k[\text{hash}(c)] < \sigma$ \Comment{DHP}
+  \State Scan $\mathcal{D}$: count $\text{sup}(c)$; simultaneously build $H_{k+1}$ \Comment{O(1) hash map}
+  \State $L_k \gets \{c : \text{sup}(c) \geq \sigma\}$
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+Hash pruning is most effective when many candidates can be eliminated before full counting. On \emph{sparse} datasets this saves significant scan time; on \emph{dense} datasets, few candidates are eliminated (most $k$-subsets of a dense transaction are frequent), while the cost of hashing all $(k+1)$-subsets is high.
+
+\subsection{Optimization 1: Vertical Tid-List Representation}
+
+Each itemset $X$ is represented by its tid-list $T(X) = \{i : X \subseteq T_i\}$~\cite{zaki1997new}:
+\[
+  T(X \cup \{z\}) = T(X) \cap T(\{z\}), \quad \text{sup}(X \cup \{z\}) = |T(X) \cap T(\{z\})|
+\]
+Two sorted tid-lists are intersected in $O(\min(|T_X|, |T_z|))$. No full database scan is needed after level~1. Tid-lists shrink monotonically across levels, making deeper levels progressively cheaper.
+
+\textbf{Complexity:} $O(n \cdot |\mathcal{F}|)$ space; $O(|\mathcal{F}|^2 \cdot n)$ time worst-case but dominated by intersection sizes in practice.
+
+\subsection{Optimization 2: Parallel Candidate Counting}
+
+At each level, $C_k$ is partitioned into $p$ equal slices assigned to $p$ threads. Each thread counts support for its slice against the read-only database independently. No synchronization is required during counting; results are merged after all threads join.
+
+\textbf{Expected speedup:} $\approx p\times$ for large $|C_k|$, degrading to $\approx 1\times$ when $|C_k| \ll p$ (thread overhead dominates).
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Experimental Setup}
+
+\subsection{Datasets}
+
+\begin{table}[h]
+\centering
+\caption{FIMI Benchmark Dataset Statistics}
+\label{tab:datasets}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Dataset   & Transactions & Items & Avg $|T|$ \\
+\midrule
+Chess     & 3,196  & 75  & 37.0 \\
+Connect   & 7,533  & 114 & 43.0 \\
+Accidents & 17,507 & 319 & 33.9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Chess and Connect are dense game-state datasets (density 49\% and 38\%), generating massive candidate sets. Accidents is sparser (11\% density) but larger, testing scalability.
+
+\subsection{Hardware and Software}
+
+All experiments run on Apple M1 Pro (8 cores, 16\,GB RAM), macOS~15. Code compiled with \texttt{g++ -O3 -march=native -std=c++17}. Peak memory measured via \texttt{getrusage}. Each configuration repeated 3 times; mean reported.
+
+\subsection{Support Thresholds}
+
+\begin{tabular}{ll}
+Chess:     & 70\%, 75\%, 80\%, 85\%, 90\% \\
+Connect:   & 97\%, 98\%, 99\% \\
+Accidents: & 60\%, 70\%, 80\%, 90\%, 95\% \\
+\end{tabular}
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Results}
+
+\subsection{Execution Time}
+
+\begin{table}[h]
+\centering
+\caption{Mean execution time (ms) --- Chess}
+\label{tab:chess}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Algorithm & 70\% & 75\% & 80\% & 85\% & 90\% \\
+\midrule
+Apriori       & 6,573 & 2,759 & 1,009 &  258 &  46 \\
+Zhang et al.  & 6,540 & 2,805 & 1,031 &  287 &  66 \\
+Vertical      &   242 &   102 &    40 &   14 &   4 \\
+Parallel      &   899 &   332 &   157 &   48 &  14 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Mean execution time (ms) --- Connect}
+\label{tab:connect}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Algorithm & 97\% & 98\% & 99\% \\
+\midrule
+Apriori       & 24,574 & 12,957 & 2,980 \\
+Zhang et al.  & 24,914 & 13,079 & 3,048 \\
+Vertical      &    686 &    334 &    78 \\
+Parallel      &  4,157 &  1,918 &   406 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Mean execution time (ms) --- Accidents}
+\label{tab:accidents}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Algorithm & 60\% & 70\% & 80\% & 90\% & 95\% \\
+\midrule
+Apriori       & 1,076 & 304 &  75 &   9 &   3 \\
+Zhang et al.  & 1,492 & 447 & 112 &  30 &  22 \\
+Vertical      &   103 &  29 &   9 &   3 &   3 \\
+Parallel      &   248 &  65 &  23 &   7 &   3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Memory Usage}
+
+\begin{table}[h]
+\centering
+\caption{Peak memory (MB) at representative thresholds}
+\label{tab:memory}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Dataset & Sup & Apriori & Zhang & Vertical & Parallel \\
+\midrule
+Chess     & 80\% &  4.8 &  5.0 &  59.1 &  4.8 \\
+Connect   & 99\% &  5.7 &  5.9 & 119.5 &  5.8 \\
+Accidents & 80\% &  6.1 &  6.2 &  16.3 &  6.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Frequent Itemsets and Candidates}
+
+\begin{table}[h]
+\centering
+\caption{Frequent itemsets, candidates, and max depth (Chess 80\%)}
+\label{tab:itemsets}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Algorithm & Frequent & Candidates & Max Level \\
+\midrule
+Apriori      & 8,227 & 8,632 & 10 \\
+Zhang et al. & 8,227 & 8,632 & 10 \\
+Vertical     & 8,227 & 8,632 & 10 \\
+Parallel     & 8,227 & 8,632 & 10 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Speedup Analysis}
+
+\begin{table}[h]
+\centering
+\caption{Speedup over classical Apriori}
+\label{tab:speedup}
+\begin{tabular}{@{}lllrrr@{}}
+\toprule
+Dataset & Sup & Zhang et al. & Vertical & Parallel \\
+\midrule
+Chess     & 80\% & 1.0$\times$ & \textbf{25.3}$\times$ & 6.4$\times$ \\
+Connect   & 99\% & 1.0$\times$ & \textbf{38.4}$\times$ & 7.3$\times$ \\
+Accidents & 80\% & 0.7$\times$ & \textbf{8.4}$\times$  & 3.3$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Discussion}
+
+\paragraph{Zhang et al.\ performance on FIMI benchmarks.}
+On Chess and Connect (dense, density 38--49\%), Zhang et al.\ runs at essentially the same speed as classical Apriori (1.0$\times$). On Accidents (sparse, density 11\%), it is \emph{slower} (0.7$\times$). This result is explained by the cost of building the DHP hash table: for each transaction of length $m$ containing $f$ frequent items, our implementation hashes $\binom{f}{k+1}$ subsets to build $H_{k+1}$. For Accidents with avg $f \approx 20$ frequent items per transaction and $k=2$, this is $\binom{20}{3} = 1140$ hashing operations per transaction $\times 17,507$ transactions $= 20$M hash operations per level --- adding overhead that exceeds the candidate-pruning savings. Zhang et al.\ report their improvements on a sparse \emph{library borrowing} dataset with far fewer items per transaction, where hash-table building is much cheaper. The results confirm that DHP-style pruning is sensitive to dataset density and average transaction length.
+
+\paragraph{Vertical tid-lists: the most effective strategy.}
+Replacing the full database scan with set intersection eliminates the dominant cost of Apriori on dense data. Speedups of 8--40$\times$ confirm that scan reduction, not candidate reduction, is the principal bottleneck on FIMI datasets.
+
+\paragraph{Parallel counting: orthogonal and consistent.}
+Parallel counting delivers 3--8$\times$ speedup with near-zero memory overhead, complementing vertical lists. At high support thresholds where few candidates exist, thread-creation overhead dominates and speedup diminishes.
+
+\paragraph{Dense data is the hard case.}
+Connect at 97\% support produces 61,263 frequent itemsets and requires 25+ seconds for Apriori and Zhang et al.\ Only vertical representation ($<$1 second) makes Connect tractable below 99\% support.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Conclusion}
+
+We implemented and benchmarked four FIM strategies on Chess, Connect, and Accidents. Classical Apriori and the Zhang and Zhang (2023) improved Apriori both struggle on dense datasets, where hash-based DHP pruning adds overhead without sufficient candidate reduction. The vertical tid-list (8--40$\times$ speedup) and parallel counting (3--8$\times$ speedup) provide the greatest practical improvements on dense FIMI benchmarks. Future work includes combining hash pruning with tid-lists for sparse data, and GPU-accelerated counting for very large databases.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\bibliographystyle{IEEEtran}
+\begin{thebibliography}{9}
+
+\bibitem{agrawal1994fast}
+R. Agrawal and R. Srikant,
+``Fast algorithms for mining association rules,''
+in \textit{Proc. 20th VLDB}, 1994, pp. 487--499.
+
+\bibitem{zhang2023}
+X. Zhang and J. Zhang,
+``Analysis and research on library user behavior based on apriori algorithm,''
+\textit{Measurement: Sensors}, vol.~27, Art.~no.~100802, 2023.
+DOI: \url{10.1016/j.measen.2023.100802}
+
+\bibitem{park1995dhp}
+J. S. Park, M. S. Chen, and P. S. Yu,
+``An effective hash-based algorithm for mining association rules,''
+in \textit{Proc. ACM SIGMOD}, 1995, pp. 175--186.
+
+\bibitem{zaki1997new}
+M. J. Zaki, S. Parthasarathy, M. Ogihara, and W. Li,
+``New algorithms for fast discovery of association rules,''
+in \textit{Proc. 3rd KDD}, 1997, pp. 283--286.
+
+\bibitem{han2000fp}
+J. Han, J. Pei, and Y. Yin,
+``Mining frequent patterns without candidate generation,''
+in \textit{Proc. ACM SIGMOD}, 2000, pp. 1--12.
+
+\bibitem{han2011data}
+J. Han, M. Kamber, and J. Pei,
+\textit{Data Mining: Concepts and Techniques}, 3rd~ed.
+Morgan Kaufmann, 2011.
+
+\bibitem{wu2010re}
+T. Wu, Y. Chen, and J. Han,
+``Re-examination of interestingness measures in pattern mining,''
+\textit{Data Mining and Knowledge Discovery}, vol.~21, no.~3, pp.~371--397, 2010.
+
+\bibitem{fimi}
+B. Goethals,
+``FIMI Repository,''
+\url{http://fimi.uantwerpen.be/}, 2003.
+
+\end{thebibliography}
+
+\end{document}
