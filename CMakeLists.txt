@@ -21,7 +21,7 @@ add_executable(fim_bench
     src/main.cpp
     src/dataset.cpp
     src/apriori.cpp
-    src/zhang_apriori.cpp
+    src/datid.cpp
     src/apriori_vertical.cpp
     src/apriori_parallel.cpp
 )

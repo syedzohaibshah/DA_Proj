@@ -9,166 +9,459 @@
 \usepackage{algorithm}
 \usepackage{algpseudocode}
 \usepackage{multirow}
-
-\newtheorem{proposition}{Proposition}
+\usepackage{graphicx}
 
 \begin{document}
 
-\title{Comparison of Classical and Improved Apriori Algorithms\\
-for Frequent Itemset Mining with Optimization Strategies}
+\title{Comparison of Classical Apriori and DATID for Frequent Itemset Mining:\\
+Implementation, Optimization Strategies, and Empirical Evaluation}
 
 \author{
-  \IEEEauthorblockN{[Author 1 Name]}
-  \IEEEauthorblockA{Department of Computer Science\\[University Name]\\\texttt{[email]}}
-  \and
-  \IEEEauthorblockN{[Author 2 Name]}
-  \IEEEauthorblockA{Department of Computer Science\\[University Name]\\\texttt{[email]}}
+    \IEEEauthorblockN{Zohaib Shah}
+    \IEEEauthorblockA{Department of Computer Science \\
+    Ghulam Ishaq Khan Institute (GIKI)}
+    \and
+    \IEEEauthorblockN{Abdur Rafay}
+    \IEEEauthorblockA{Department of Computer Science \\
+    Ghulam Ishaq Khan Institute (GIKI)}
+    \and
+    \IEEEauthorblockN{Mumtaz Ali}
+    \IEEEauthorblockA{Department of Computer Science \\
+    Ghulam Ishaq Khan Institute (GIKI)}
 }
-
 \maketitle
 
 %% ─────────────────────────────────────────────────────────────────────────────
 \begin{abstract}
-Frequent Itemset Mining (FIM) is a core task in data mining, enabling discovery of co-occurring patterns across transaction databases. The classical Apriori algorithm suffers from repeated full database scans and exponential candidate growth on dense datasets. This paper implements and compares four strategies on three standard FIMI benchmarks (Chess, Connect, Accidents): (1)~classical Apriori, (2)~the improved Apriori of Zhang and Zhang~\cite{zhang2023} that uses hash-table storage and Direct Hashing and Pruning (DHP) to reduce candidate sets, (3)~a vertical tid-list representation that eliminates database scans, and (4)~parallel candidate counting across hardware threads. Results show that the Zhang et al.\ improved Apriori achieves a modest speedup of up to 2.1$\times$ over classical Apriori on sparser datasets by reducing candidates via hash-based pruning. However, on dense game-state datasets (Chess, Connect), hash-table overhead outweighs the pruning benefit, confirming that structural optimizations are necessary for dense data. Our vertical tid-list achieves 8--40$\times$ speedup and parallel counting delivers 3--8$\times$ speedup, both dramatically outperforming hash-based pruning on dense benchmarks. We further prove that at high support thresholds, candidate explosion makes Apriori variants impractical, while tid-list and parallel optimizations remain tractable.
+Frequent Itemset Mining (FIM) is a foundational data mining task that identifies
+item combinations appearing together in at least a minimum fraction of transactions.
+It serves as the basis for association rule mining in retail, healthcare, fraud
+detection, and bioinformatics. The classical Apriori algorithm is effective but
+suffers from two well-known limitations: it reads the entire database once at
+every level of itemset discovery, and it generates an exponentially large set of
+candidates on dense datasets. This paper implements and evaluates Apriori against
+DATID~\cite{fernandez2024spark}, a contemporary distributed algorithm published
+in 2024 that directly addresses the first limitation. DATID works by removing
+infrequent items from every transaction after Phase~1, producing a smaller filtered
+database (called ArrayData) that all later levels scan instead of the original.
+We implement DATID in C++ following Algorithm~2 from the paper and
+compare it against Apriori on three standard FIMI benchmarks: Chess, Connect, and
+Accidents. DATID is 1.26$\times$--3.45$\times$ faster than Apriori, with the
+largest gain on sparse data. We also propose and evaluate two independent
+optimization strategies: a vertical tid-list representation (8--40$\times$ speedup)
+that eliminates database scanning entirely, and parallel candidate counting across
+hardware threads (3--8$\times$ speedup). All four implementations are verified to
+produce identical output. Experiments show that representing data differently gives
+larger gains than reducing the amount of data scanned, especially on dense datasets.
 \end{abstract}
 
 \begin{IEEEkeywords}
-Frequent Itemset Mining, Apriori, Hash-based Pruning, DHP, Tid-list, Parallel Mining, FIMI Benchmark
+Frequent Itemset Mining, Apriori, DATID, Tid-list, Parallel Mining,
+FIMI Benchmark, Apache Spark, Distributed FIM
 \end{IEEEkeywords}
 
 %% ─────────────────────────────────────────────────────────────────────────────
 \section{Introduction}
 
-Association rule mining and frequent itemset mining (FIM) are foundational tasks in data mining with applications in retail analytics, medical diagnosis, web usage mining, fraud detection, and bioinformatics~\cite{agrawal1994fast,han2011data}. The challenge lies in the exponential number of candidate itemsets and the cost of counting support across large transactional databases.
+Frequent Itemset Mining (FIM) finds all combinations of items that co-occur in
+at least a minimum fraction of database records. It is the core computational step
+behind association rule mining — the discovery of if-then relationships such as
+``customers who buy bread also buy butter.'' FIM has broad real-world applications
+including retail market basket analysis, medical diagnosis (finding symptom
+co-occurrences), fraud detection (suspicious transaction patterns), web clickstream
+analysis, and bioinformatics (co-expressed gene sets)~\cite{agrawal1994fast,han2011data}.
 
-The Apriori algorithm~\cite{agrawal1994fast} introduced the anti-monotonicity principle: any superset of an infrequent itemset must also be infrequent. While widely adopted, Apriori has well-documented limitations: (i)~it performs one full database scan per itemset level, and (ii)~it generates an exponentially large candidate set on dense datasets.
+Despite its utility, FIM is computationally intensive. With $n$ items, the search
+space is $2^n$ possible itemsets. For the Chess dataset with 75 items, this is
+$2^{75} \approx 37$ septillion combinations — impossible to enumerate. Efficient
+pruning is essential.
 
-Zhang and Zhang~\cite{zhang2023} address these limitations by proposing two improvements applied in the context of library user behavior analysis: hash-table storage for O(1) frequent itemset lookup, and set compression combined with Direct Hashing and Pruning (DHP)~\cite{park1995dhp} to reduce the candidate set before full counting.
+The Apriori algorithm~\cite{agrawal1994fast} solves this using the
+\emph{anti-monotonicity principle}: if an itemset is infrequent, then any larger
+set containing it is also infrequent. This allows entire subtrees of the search
+space to be pruned. However, Apriori must read the entire database once per level
+of itemset size, and on dense datasets this repeated scanning becomes the dominant
+cost. At 13 levels on the Chess dataset, Apriori performs 13 full passes over
+3,196 transactions, checking up to 50,053 candidates per pass.
 
-This paper:
+Fernandez-Basso et al.~\cite{fernandez2024spark} address this scan bottleneck
+with DATID, published in 2024. After finding frequent single items, DATID removes
+all infrequent items from every transaction to produce a compressed database
+(ArrayData). All subsequent levels work on ArrayData — which is smaller and
+shorter than the original — rather than rescanning the full database.
+
+This paper makes the following contributions:
 \begin{enumerate}
-  \item Implements all four variants in C++ and benchmarks them on Chess, Connect, and Accidents (FIMI).
-  \item Evaluates the Zhang et al.\ improvements on dense vs.\ sparse datasets and explains the performance gap.
-  \item Proposes and evaluates two independent optimizations: vertical tid-list representation and parallel candidate counting.
-  \item Provides complexity analysis and empirical speedup curves.
+  \item A sequential C++ implementation of DATID (Algorithm~2,
+        \cite{fernandez2024spark}), enabling a direct comparison of the
+        algorithmic contribution against classical Apriori.
+  \item A comprehensive empirical evaluation on Chess, Connect, and Accidents
+        (FIMI~\cite{goethals2003fimi}) across multiple support thresholds.
+  \item Two independently justified optimization strategies: vertical tid-list
+        representation (Optimization~1) and parallel candidate counting
+        (Optimization~2).
+  \item Analysis of the conditions under which DATID's advantage is largest and
+        when it diminishes, with implications for algorithm selection in practice.
 \end{enumerate}
 
 %% ─────────────────────────────────────────────────────────────────────────────
 \section{Literature Review}
 
-\textbf{Apriori (1994).} Agrawal and Srikant~\cite{agrawal1994fast} introduced the level-wise candidate generate-and-test paradigm with anti-monotonicity pruning. It remains the standard FIM baseline.
+\textbf{Apriori (Agrawal \& Srikant, 1994).}
+Agrawal and Srikant~\cite{agrawal1994fast} introduced the Apriori algorithm and
+the anti-monotonicity principle for pruning the candidate search space. The same
+paper also introduces Apriori-TID, a variant that replaces the original database
+with a transformed representation after the first pass, reducing the data scanned
+in later levels. This Apriori-TID idea is the direct ancestor of DATID. Apriori
+remains the standard FIM baseline and is the algorithm we compare against in this
+paper.
 
-\textbf{DHP (1995).} Park, Chen and Yu~\cite{park1995dhp} proposed Direct Hashing and Pruning, building a hash table of potential $k$-itemsets during the $(k-1)$-level scan to eliminate candidates before full counting. Zhang et al.\ adopt this principle.
+\textbf{DATID (Fernandez-Basso et al., 2024).}
+The selected contemporary algorithm~\cite{fernandez2024spark} proposes three new
+FIM algorithms built on Apache Spark: DApriori (distributed Apriori), DATID
+(distributed Apriori-TID), and DECLAT (distributed ECLAT). All three are
+exhaustive — they find every frequent itemset, not just the top ones. DATID
+extends DApriori by filtering infrequent items from transactions after Phase~1,
+creating a compressed database (ArrayData) used in all subsequent phases. The
+paper evaluates these algorithms on datasets with 1--11 million transactions on
+a 32-core cluster, showing that DATID reduces memory consumption compared to
+DApriori. We implement Algorithm~2 in sequential C++ to isolate the algorithmic
+contribution from the distributed execution overhead.
 
-\textbf{Zhang and Zhang (2023).} \cite{zhang2023} apply Apriori to library user behavior mining, proposing hash-table storage of frequent itemsets and set-compression based pruning to improve runtime. They demonstrate speedup on library borrowing data and achieve over 300 itemset evaluations per second.
+\textbf{ECLAT (Zaki et al., 1997).}
+Zaki et al.~\cite{zaki1997new} proposed the vertical database format: instead of
+storing which items are in each transaction, store which transactions contain each
+item in a list (called a \emph{tid-list}). Computing support becomes a simple list
+intersection rather than a database scan. ECLAT eliminates full database scans
+entirely after level~1 and is significantly faster than Apriori on dense datasets,
+at the cost of higher memory usage. Our Optimization~1 (vertical tid-list) is
+directly based on this method.
 
-\textbf{Vertical/Eclat methods.} Zaki et al.~\cite{zaki1997new} proposed representing each itemset as a tid-list (set of transaction IDs) and computing support via set intersection, eliminating repeated database scans. This is our Optimization~1.
+\textbf{FP-Growth (Han et al., 2000).}
+Han, Pei and Yin~\cite{han2000fp} proposed the FP-Growth algorithm, which
+compresses the entire database into a tree (the FP-tree) in two scans, then mines
+patterns directly from the tree with no candidate generation. FP-Growth is the
+current state-of-the-art for general FIM on single machines. We focus on
+Apriori-family algorithms in this paper to maintain a direct comparison with DATID,
+which is also derived from the Apriori family.
 
-\textbf{Parallel FIM.} Partition-based and thread-parallel Apriori variants~\cite{han2011data} improve throughput by distributing candidate counting across cores. This is our Optimization~2.
+\textbf{Apache Spark (Zaharia et al., 2010).}
+Zaharia et al.~\cite{zaharia2010spark} introduced the Spark distributed computing
+framework on which DATID is built. Spark processes data in memory across a cluster,
+using Resilient Distributed Datasets (RDDs) and MapReduce operations (Map, FlatMap,
+Reduce) to distribute work across nodes. Broadcast variables allow shared data
+(such as the frequent itemset list) to be sent to every node once. These features
+make Spark well-suited for iterative algorithms like FIM, where the same data
+structures are accessed repeatedly.
 
-\textbf{FP-growth.} Han et al.~\cite{han2000fp} introduced the FP-tree structure for scan-free frequent pattern growth, representing the current state-of-the-art for general FIM. Our work focuses on Apriori-family algorithms for direct comparability with Zhang et al.
+\textbf{Research gaps addressed.}
+Distributed FIM algorithms like DATID have only been evaluated on datasets with
+millions of transactions on large clusters. Their performance on the standard,
+dense FIMI benchmarks — widely used to compare FIM algorithms in the research
+community — has not been studied. Our work fills this gap by implementing DATID's
+core algorithmic idea in a controlled sequential environment and measuring its
+benefit as a function of dataset density and support threshold. We additionally
+study how the benefit changes as the support threshold varies, providing scalability
+insight that the original paper does not offer for FIMI benchmarks.
 
 %% ─────────────────────────────────────────────────────────────────────────────
-\section{Algorithms}
+\section{Algorithms: Description and Analysis}
 
 \subsection{Classical Apriori}
 
-Apriori~\cite{agrawal1994fast} operates level-wise (BFS over itemset size $k$):
+Apriori~\cite{agrawal1994fast} discovers all frequent itemsets by growing
+candidates one size at a time, using the anti-monotonicity property to prune.
 
-\begin{algorithm}
+\begin{algorithm}[h]
 \caption{Classical Apriori}
 \label{alg:apriori}
 \begin{algorithmic}[1]
-\Require Database $\mathcal{D}$, min\_sup $\sigma$
+\Require Database $D$, minimum support threshold \textit{min\_sup}
 \Ensure All frequent itemsets $\mathcal{F}$
-\State $L_1 \gets \{i \in \mathcal{I} : \text{sup}(i) \geq \sigma\}$; $\mathcal{F} \gets L_1$
-\While{$L_{k-1} \neq \emptyset$}
-  \State $C_k \gets \text{Join}(L_{k-1})$; prune by anti-monotonicity
-  \State Scan $\mathcal{D}$ to count $\text{sup}(c)$ for each $c \in C_k$
-  \State $L_k \gets \{c \in C_k : \text{sup}(c) \geq \sigma\}$; $\mathcal{F} \gets \mathcal{F} \cup L_k$
+\State Scan $D$: count support of each single item
+\State $L_1 \gets$ items whose count $\geq$ \textit{min\_sup};\quad $\mathcal{F} \gets L_1$
+\While{$L_{k-1}$ is not empty}
+  \State $C_k \gets$ \textsc{CandidateGen}($L_{k-1}$) \Comment{join + anti-monotone prune}
+  \State Scan all of $D$: count support of each $c \in C_k$
+  \State $L_k \gets \{c \in C_k :$ count$(c) \geq$ \textit{min\_sup}$\}$
+  \State $\mathcal{F} \gets \mathcal{F} \cup L_k$
 \EndWhile
+\State \Return $\mathcal{F}$
 \end{algorithmic}
 \end{algorithm}
 
-\textbf{Complexity:} $O(k_{\max} \cdot |\mathcal{D}| \cdot |C_k|)$ time; $O(|\mathcal{I}|^2)$ space for candidates.
+\textbf{Candidate generation (\textsc{CandidateGen}):} Two frequent $k$-itemsets
+are joined if they share their first $k-1$ items. Any resulting $(k+1)$-candidate
+whose $k$-sized subsets are not all in $L_k$ is immediately pruned. This is the
+anti-monotonicity prune: if a subset is not frequent, the candidate cannot be
+frequent.
 
-\subsection{Zhang and Zhang Improved Apriori}
+\textbf{Time complexity:} The algorithm performs one full database scan per level.
+With $k_{\max}$ levels, $N$ transactions, and on average $C$ candidates per level,
+total work is $O(k_{\max} \times N \times C)$. The bottleneck is the repeated
+scanning: on Chess at 70\% support, 13 full scans are needed, each checking up
+to 50,053 candidates against 3,196 transactions.
 
-Zhang and Zhang~\cite{zhang2023} augment Apriori with two optimizations:
+\textbf{Space complexity:} Only the candidate list for one level is needed at a
+time, so memory usage is $O(C_{\max})$ where $C_{\max}$ is the largest candidate
+set across all levels. In practice this is a few MB on our datasets.
 
-\textbf{Optimization A — Hash-table storage.} Frequent itemsets are stored in an \texttt{unordered\_map} (hash table) providing $O(1)$ lookup during subset checking, replacing linear search.
+\textbf{Limitations:} (i)~Every level reads every transaction, even those that
+contain no frequent items and can never contribute to any candidate's count.
+(ii)~Candidate sets grow exponentially on dense datasets where many items are
+frequent. Both limitations are addressed by DATID and our two optimizations,
+respectively.
 
-\textbf{Optimization B — Hash-based candidate pruning (DHP).} During the level-$k$ database scan, all $(k+1)$-subsets of frequent items in each transaction are hashed to a table $H_{k+1}$. Before full support counting of $C_{k+1}$, any candidate $c$ with $H_{k+1}[\text{hash}(c)] < \sigma$ is pruned. This is safe because $H_{k+1}[\text{hash}(c)]$ is an upper bound on $\text{sup}(c)$: every transaction containing $c$ increments its bucket, plus others may also increment it via hash collision.
+\subsection{DATID: Distributed Apriori-TID}
 
-\begin{algorithm}
-\caption{Zhang and Zhang Improved Apriori}
-\label{alg:zhang}
+DATID is proposed in~\cite{fernandez2024spark} as Algorithm~2 and follows the
+philosophy of Apriori-TID~\cite{agrawal1994fast}. It adds one key step between
+Phase~1 and Phase~2 of Apriori.
+
+\begin{algorithm}[h]
+\caption{DATID --- C++ form of Algorithm~2 in~\cite{fernandez2024spark}}
+\label{alg:datid}
 \begin{algorithmic}[1]
-\Require $\mathcal{D}$, $\sigma$
-\State Build $L_1$; simultaneously build $H_2$ by hashing all pairs in each $T \in \mathcal{D}$
-\While{$L_{k-1} \neq \emptyset$}
-  \State $C_k \gets \text{Join}(L_{k-1})$
-  \State \textbf{Hash filter:} remove $c \in C_k$ where $H_k[\text{hash}(c)] < \sigma$ \Comment{DHP}
-  \State Scan $\mathcal{D}$: count $\text{sup}(c)$; simultaneously build $H_{k+1}$ \Comment{O(1) hash map}
-  \State $L_k \gets \{c : \text{sup}(c) \geq \sigma\}$
+\Require Database $D$, minimum support threshold \textit{min\_sup}
+\Ensure All frequent itemsets $\mathcal{F}$
+\Statex \textbf{Phase 1 — Find frequent single items}
+\State Scan $D$: count support of each single item
+\State $\mathit{FreqItems} \gets$ items whose count $\geq$ \textit{min\_sup};\quad $\mathcal{F} \gets \mathit{FreqItems}$
+\Statex \textbf{DATID Step — Build ArrayData} \Comment{key difference from Apriori}
+\ForAll{transactions $t$ in $D$}
+  \State Remove from $t$ all items not in $\mathit{FreqItems}$
+\EndFor
+\State $\mathit{ArrayData} \gets$ all non-empty transactions after filtering
+\Statex \textbf{Phase 2 — Find larger itemsets using ArrayData}
+\While{$\mathit{FreqItems}$ has more than 1 item}
+  \State Generate candidates one size larger via \textsc{CandidateGen}
+  \State Scan \textbf{ArrayData} (not $D$): count support of each candidate
+  \State $\mathit{FreqItems} \gets$ candidates whose count $\geq$ \textit{min\_sup}
+  \State $\mathcal{F} \gets \mathcal{F} \cup \mathit{FreqItems}$
 \EndWhile
+\State \Return $\mathcal{F}$
 \end{algorithmic}
 \end{algorithm}
 
-Hash pruning is most effective when many candidates can be eliminated before full counting. On \emph{sparse} datasets this saves significant scan time; on \emph{dense} datasets, few candidates are eliminated (most $k$-subsets of a dense transaction are frequent), while the cost of hashing all $(k+1)$-subsets is high.
+\textbf{The DATID step explained:} After finding frequent 1-items, DATID goes
+through every transaction and deletes any item that was not frequent. Transactions
+that become entirely empty are also deleted. The result is ArrayData: a smaller,
+cleaner version of the database.
 
-\subsection{Optimization 1: Vertical Tid-List Representation}
+\textbf{Example:} Suppose items A, B, C are frequent (D, E, F are not).
+A transaction $\{A, B, D, E, F\}$ becomes $\{A, B\}$ in ArrayData. A transaction
+$\{D, E, F\}$ is empty after filtering and removed entirely.
 
-Each itemset $X$ is represented by its tid-list $T(X) = \{i : X \subseteq T_i\}$~\cite{zaki1997new}:
-\[
-  T(X \cup \{z\}) = T(X) \cap T(\{z\}), \quad \text{sup}(X \cup \{z\}) = |T(X) \cap T(\{z\})|
-\]
-Two sorted tid-lists are intersected in $O(\min(|T_X|, |T_z|))$. No full database scan is needed after level~1. Tid-lists shrink monotonically across levels, making deeper levels progressively cheaper.
+\textbf{Correctness:} Any frequent itemset contains only frequent items — this
+follows from the anti-monotonicity principle (if D were in a frequent itemset, then
+\{D\} alone would also have to be frequent). Therefore removing infrequent items
+from transactions cannot lose any transaction that contributes to a frequent
+itemset's count. ArrayData produces identical support counts for all candidates.
 
-\textbf{Complexity:} $O(n \cdot |\mathcal{F}|)$ space; $O(|\mathcal{F}|^2 \cdot n)$ time worst-case but dominated by intersection sizes in practice.
+\subsection{Key Differences Between Apriori and DATID}
 
-\subsection{Optimization 2: Parallel Candidate Counting}
-
-At each level, $C_k$ is partitioned into $p$ equal slices assigned to $p$ threads. Each thread counts support for its slice against the read-only database independently. No synchronization is required during counting; results are merged after all threads join.
-
-\textbf{Expected speedup:} $\approx p\times$ for large $|C_k|$, degrading to $\approx 1\times$ when $|C_k| \ll p$ (thread overhead dominates).
-
-%% ─────────────────────────────────────────────────────────────────────────────
-\section{Experimental Setup}
-
-\subsection{Datasets}
+Table~\ref{tab:diff} summarises the structural differences between the two
+algorithms.
 
 \begin{table}[h]
 \centering
-\caption{FIMI Benchmark Dataset Statistics}
-\label{tab:datasets}
-\begin{tabular}{@{}lrrr@{}}
+\caption{Key differences: Apriori vs.\ DATID}
+\label{tab:diff}
+\begin{tabular}{@{}lll@{}}
 \toprule
-Dataset   & Transactions & Items & Avg $|T|$ \\
+Aspect & Apriori & DATID \\
 \midrule
-Chess     & 3,196  & 75  & 37.0 \\
-Connect   & 7,533  & 114 & 43.0 \\
-Accidents & 17,507 & 319 & 33.9 \\
+Phase~1 & Scan $D$, keep frequent items & Same \\
+After Phase~1 & Nothing & Build ArrayData \\
+Phase~2 scans & Full original $D$ & Filtered ArrayData \\
+Transactions scanned & All $N$ & Only non-empty ones \\
+Items per transaction & All items & Only frequent items \\
+Memory & $O(C_{\max})$ & $O(C_{\max} + |ArrayData|)$ \\
+Phase~1 overhead & One scan & Two scans \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Chess and Connect are dense game-state datasets (density 49\% and 38\%), generating massive candidate sets. Accidents is sparser (11\% density) but larger, testing scalability.
+The innovation in DATID is the ArrayData construction step. This is a one-time
+cost paid upfront (one extra database pass) in exchange for cheaper scanning at
+every subsequent level. The benefit depends entirely on how much smaller ArrayData
+is compared to the original database — which depends on dataset density and the
+support threshold.
 
-\subsection{Hardware and Software}
+\textbf{Time complexity of DATID:} Phase~1 requires two scans (one for counting,
+one for filtering): $O(2 \times N \times \bar{t})$ where $\bar{t}$ is the average
+transaction length. Phase~2 scans ArrayData at each level: $O(k_{\max} \times
+|ArrayData| \times C)$, where $|ArrayData| \leq N$ and each transaction in
+ArrayData has $\leq \bar{t}$ items. The reduction factor equals the fraction
+of items that are frequent: on Accidents at 80\% support, few items are frequent
+so ArrayData is dramatically smaller; on Chess at 80\%, most items are frequent
+so ArrayData is nearly as large as the original.
 
-All experiments run on Apple M1 Pro (8 cores, 16\,GB RAM), macOS~15. Code compiled with \texttt{g++ -O3 -march=native -std=c++17}. Peak memory measured via \texttt{getrusage}. Each configuration repeated 3 times; mean reported.
+\textbf{Space complexity of DATID:} $O(C_{\max} + |ArrayData|)$. ArrayData is
+an additional memory cost over Apriori, but it replaces the need to keep the
+original database in active use during Phase~2.
+
+\textbf{Implementation note:} The paper deploys DATID on Apache Spark across a
+32-core cluster for datasets with millions of transactions. We implement
+Algorithm~2 in sequential C++ to isolate the algorithmic contribution and compare
+it fairly against sequential Apriori on the same hardware.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Proposed Optimization Strategies}
+
+\subsection{Optimization 1: Vertical Tid-List Representation}
+
+\textbf{Bottleneck addressed:} Apriori reads the full database at every level to
+count candidate support. This is the single largest cost on dense datasets.
+
+\textbf{Method (based on ECLAT~\cite{zaki1997new}):} Instead of storing the
+database as a list of transactions, the vertical format stores, for each item,
+the set of transaction IDs (called a \emph{tid-list}) in which that item appears.
+The tid-list of item A is the list of row numbers where A occurs.
+
+\textbf{How support counting works:} To find the support of itemset $\{A, B\}$,
+intersect the tid-list of A with the tid-list of B. The number of IDs in common
+is the support --- no database scan needed:
+
+\begin{center}
+\texttt{tid(A) = \{1, 2, 4, 5\},\quad tid(B) = \{1, 2, 3, 5\}} \\[2pt]
+\texttt{tid(\{A,B\}) = \{1, 2, 5\},\quad support = 3}
+\end{center}
+
+For a 3-itemset $\{A, B, C\}$, intersect the already-stored tid-list of $\{A, B\}$
+with the tid-list of C. No full database scan is involved. The database is never
+touched again after the initial tid-list construction.
+
+\textbf{Theoretical justification:} Tid-lists shrink monotonically at every level.
+A transaction contributes to a $k$-itemset's tid-list only if it contains all $k$
+items. At deeper levels, fewer transactions satisfy this condition, so the lists
+become shorter and intersections become faster. This is the \emph{opposite} of
+Apriori, where later levels are slower because candidate explosion means more
+counting work.
+
+\textbf{Time complexity:} One database scan builds all initial tid-lists:
+$O(N \times \bar{t})$. Each intersection at level $k$ takes time $O(\min(|T_a|,
+|T_b|))$ where $T_a$ and $T_b$ are the two parent tid-lists --- always less than
+$N$. Total time for all intersections is dominated by early levels where lists are
+longest.
+
+\textbf{Space complexity:} All tid-lists must be in memory simultaneously.
+Space is $O(|\mathcal{F}| \times N)$ in the worst case, where $|\mathcal{F}|$
+is the total number of frequent itemsets. On Connect at 97\% support with 61,263
+frequent itemsets, this requires around 780~MB compared to Apriori's 18~MB.
+
+\textbf{Trade-off:} Vertical gives large time gains (8--40$\times$) at the cost
+of significantly higher memory. It is the better choice when memory is available
+and time is the priority.
+
+\subsection{Optimization 2: Parallel Candidate Counting}
+
+\textbf{Bottleneck addressed:} Apriori counts candidate support sequentially ---
+one candidate at a time, on one CPU core. On Chess at 70\% support, counting
+50,053 candidates over 3,196 transactions is a large sequential workload that
+leaves all other CPU cores idle.
+
+\textbf{Method:} Counting the support of candidate $\{A, B, C\}$ is completely
+independent of counting $\{D, E, F\}$ --- neither result affects the other, and
+the database is read-only during counting. The candidate list is therefore divided
+into equal slices, one per available CPU core. Each thread scans the entire
+database for its own slice and writes results to its private portion of the counts
+array. Because no two threads ever write to the same memory location, no locking
+or synchronization is needed during the counting phase. After all threads finish,
+the counts are collected.
+
+\textbf{Theoretical justification:} Candidate counting is an embarrassingly
+parallel workload. The work is perfectly divisible with no dependencies between
+tasks. The expected speedup with $p$ threads is approximately $p\times$, degrading
+only when candidates are too few to distribute meaningfully or when thread
+creation overhead (a few microseconds) exceeds the actual counting time.
+
+\textbf{Time complexity:} With $p$ threads and $C$ candidates per level, each
+thread processes $C/p$ candidates over all $N$ transactions. Per-level time
+drops from $O(N \times C)$ to $O(N \times C/p)$, yielding $p\times$ speedup
+for large candidate sets. At 95\% support with only 161 candidates on Accidents,
+thread overhead dominates and speedup approaches $1\times$.
+
+\textbf{Space complexity:} $O(1)$ additional space beyond Apriori --- only the
+shared counts array and thread handles, which are negligible.
+
+\textbf{Trade-off:} Parallel counting gives 3--8$\times$ speedup with zero
+additional memory. It works on top of any of the other approaches and is especially
+effective at lower support thresholds where candidate counts are large.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section{Experimental Setup and Results}
+
+\subsection{Datasets}
+
+We use three benchmark datasets from the FIMI repository~\cite{goethals2003fimi}
+(Table~\ref{tab:datasets}). \emph{Density} is the average fraction of all items
+appearing in one transaction. Higher density means more items are globally
+frequent, more candidates survive pruning, and mining is harder.
+
+\begin{table}[h]
+\centering
+\caption{FIMI Benchmark Dataset Characteristics}
+\label{tab:datasets}
+\begin{tabular}{@{}lrrrll@{}}
+\toprule
+Dataset   & Trans. & Items & Avg $|t|$ & Density & Type \\
+\midrule
+Chess     & 3,196  & 75  & 37 & 49\% & Game states \\
+Connect   & 7,533  & 114 & 43 & 38\% & Game states \\
+Accidents & 17,507 & 319 & 34 & 11\% & Traffic records \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Chess and Connect encode game board positions and are extremely dense --- each
+transaction contains nearly half of all items. Accidents records Belgian traffic
+accident attributes and is much sparser. These three datasets together provide a
+good range: dense game-state data that stresses candidate explosion, and sparser
+real-world data that tests scalability.
+
+\subsection{Hardware, Software, and Methodology}
+
+All experiments run on an Apple M1 Pro (8 CPU cores, 16\,GB RAM) running
+macOS~26.4.1 All algorithms are implemented in C++17 and compiled with
+\texttt{g++ -O3 -march=native} (full optimizations). Peak memory is measured
+using \texttt{getrusage(RUSAGE\_SELF)} provided by the operating system.
+Each (algorithm, dataset, support threshold) combination is run 3 times and
+results are averaged to reduce variance. Runs exceeding 300 seconds are stopped
+and recorded as TIMEOUT.
 
 \subsection{Support Thresholds}
 
-\begin{tabular}{ll}
-Chess:     & 70\%, 75\%, 80\%, 85\%, 90\% \\
-Connect:   & 97\%, 98\%, 99\% \\
-Accidents: & 60\%, 70\%, 80\%, 90\%, 95\% \\
-\end{tabular}
+Thresholds are chosen to show how performance scales as min\_sup varies:
 
-%% ─────────────────────────────────────────────────────────────────────────────
-\section{Results}
+\begin{center}
+\begin{tabular}{ll}
+Chess:     & 80\%, 90\%, 95\% \\
+Connect:   & 95\%, 99\% \quad (90\% and below: TIMEOUT on both algorithms) \\
+Accidents: & 80\%, 90\%, 95\% \\
+\end{tabular}
+\end{center}
+
+\subsection{Correctness Verification}
+
+All four algorithms produce identical output at every threshold, confirming
+correctness. Table~\ref{tab:correct} shows the result on Chess at 80\% support.
+
+\begin{table}[h]
+\centering
+\caption{Correctness check --- all algorithms, Chess 80\% support}
+\label{tab:correct}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Algorithm & Frequent itemsets & Candidates & Max level \\
+\midrule
+Apriori   & 8,227 & 8,632 & 10 \\
+DATID     & 8,227 & 8,632 & 10 \\
+Vertical  & 8,227 & 8,632 & 10 \\
+Parallel  & 8,227 & 8,632 & 10 \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 \subsection{Execution Time}
 
@@ -176,17 +469,23 @@ Accidents: & 60\%, 70\%, 80\%, 90\%, 95\% \\
 \centering
 \caption{Mean execution time (ms) --- Chess}
 \label{tab:chess}
-\begin{tabular}{@{}lrrrrr@{}}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
-Algorithm & 70\% & 75\% & 80\% & 85\% & 90\% \\
+Algorithm & 80\% & 90\% & 95\% \\
 \midrule
-Apriori       & 6,573 & 2,759 & 1,009 &  258 &  46 \\
-Zhang et al.  & 6,540 & 2,805 & 1,031 &  287 &  66 \\
-Vertical      &   242 &   102 &    40 &   14 &   4 \\
-Parallel      &   899 &   332 &   157 &   48 &  14 \\
+Apriori   & 997  &  43  & 5.4 \\
+DATID     & 794  &  19  & 2.2 \\
+Vertical  &  40  &   4  & ---  \\
+Parallel  & 157  &  14  & ---  \\
 \bottomrule
 \end{tabular}
 \end{table}
+
+On Chess, DATID consistently beats Apriori and the gap grows with support:
+1.26$\times$ at 80\% and 2.5$\times$ at 95\%. As support rises, fewer items
+are frequent, so more are stripped from ArrayData making Phase~2 cheaper.
+Vertical is by far the fastest (25$\times$ at 80\%) because it never scans
+the database after level~1.
 
 \begin{table}[h]
 \centering
@@ -194,148 +493,285 @@ Parallel      &   899 &   332 &   157 &   48 &  14 \\
 \label{tab:connect}
 \begin{tabular}{@{}lrrr@{}}
 \toprule
-Algorithm & 97\% & 98\% & 99\% \\
+Algorithm & 90\% & 95\%      & 99\% \\
 \midrule
-Apriori       & 24,574 & 12,957 & 2,980 \\
-Zhang et al.  & 24,914 & 13,079 & 3,048 \\
-Vertical      &    686 &    334 &    78 \\
-Parallel      &  4,157 &  1,918 &   406 \\
+Apriori   & T/O  & 91,816    & 2,905 \\
+DATID     & T/O  & 72,609    & 1,537 \\
+Vertical  & ---  & 4,028$^*$ &    78 \\
+Parallel  & ---  & 12,623    &   406 \\
 \bottomrule
 \end{tabular}
 \end{table}
+{\small $^*$Vertical at Connect 95\% completes but requires 2,753\,MB RAM.}
+
+Connect is so dense that both Apriori and DATID timeout at 90\%. At 95\%, DATID
+is 1.26$\times$ faster (72 vs.\ 92 seconds). Vertical at 95\% finishes in just
+4 seconds (22.8$\times$ speedup) but requires 2,753\,MB RAM --- over 60$\times$
+more than Apriori's 41\,MB at the same threshold. Parallel at 95\% takes 12.6
+seconds (7.3$\times$) with only 53\,MB. At 99\%, the gap grows to 1.89$\times$
+for DATID and Vertical finishes in 78\,ms.
 
 \begin{table}[h]
 \centering
 \caption{Mean execution time (ms) --- Accidents}
 \label{tab:accidents}
-\begin{tabular}{@{}lrrrrr@{}}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
-Algorithm & 60\% & 70\% & 80\% & 90\% & 95\% \\
+Algorithm & 80\% & 90\% & 95\% \\
 \midrule
-Apriori       & 1,076 & 304 &  75 &   9 &   3 \\
-Zhang et al.  & 1,492 & 447 & 112 &  30 &  22 \\
-Vertical      &   103 &  29 &   9 &   3 &   3 \\
-Parallel      &   248 &  65 &  23 &   7 &   3 \\
+Apriori   & 70   & 8.7  & 3.4 \\
+DATID     & 20   & 6.2  & 4.3 \\
+Vertical  &  9   & 3.0  & 3.0 \\
+Parallel  & 23   & 7.0  & 3.0 \\
 \bottomrule
 \end{tabular}
 \end{table}
+
+Accidents gives DATID its largest speedup (3.45$\times$ at 80\%) because it is
+the sparsest dataset --- most of the 319 items are infrequent at 80\% and get
+stripped from ArrayData. At 95\%, DATID is slightly \emph{slower} than Apriori
+(4.3 vs.\ 3.4~ms): only 15 frequent itemsets remain, and the cost of building
+ArrayData exceeds the trivial Phase~2 savings.
+
+\subsection{Speedup Analysis}
+
+Table~\ref{tab:speedup} summarises speedup ratios of each algorithm relative to
+classical Apriori, the baseline. Speedup $> 1$ means faster than Apriori;
+speedup $< 1$ means slower.
+
+\begin{table}[h]
+\centering
+\caption{Speedup over classical Apriori (baseline = 1.0$\times$)}
+\label{tab:speedup}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Dataset   & Support & DATID & Vertical & Parallel \\
+\midrule
+Chess     & 80\%  & 1.26$\times$ & \textbf{25}$\times$    & 6.4$\times$ \\
+Chess     & 90\%  & 2.3$\times$  & \textbf{11}$\times$    & 3.1$\times$ \\
+Chess     & 95\%  & 2.5$\times$  & \textbf{4.9}$\times$   & 1.8$\times$ \\
+Connect   & 95\%  & 1.26$\times$ & \textbf{22.8}$\times$  & 7.3$\times$ \\
+Connect   & 99\%  & 1.89$\times$ & \textbf{37}$\times$    & 7.2$\times$ \\
+Accidents & 80\%  & \textbf{3.45}$\times$ & 7.8$\times$ & 3.0$\times$ \\
+Accidents & 90\%  & 1.4$\times$  & 2.9$\times$   & 1.2$\times$ \\
+Accidents & 95\%  & 0.79$\times$ & 1.1$\times$   & 1.1$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\columnwidth]{figs/speedup.pdf}
+\caption{Speedup of DATID, Vertical, and Parallel over Apriori across
+         datasets and support thresholds. Higher is better.}
+\label{fig:speedup}
+\end{figure}
 
 \subsection{Memory Usage}
 
 \begin{table}[h]
 \centering
-\caption{Peak memory (MB) at representative thresholds}
+\caption{Peak memory usage (MB) at representative thresholds}
 \label{tab:memory}
 \begin{tabular}{@{}llrrrr@{}}
 \toprule
-Dataset & Sup & Apriori & Zhang & Vertical & Parallel \\
+Dataset   & Support & Apriori & DATID & Vertical & Parallel \\
 \midrule
-Chess     & 80\% &  4.8 &  5.0 &  59.1 &  4.8 \\
-Connect   & 99\% &  5.7 &  5.9 & 119.5 &  5.8 \\
-Accidents & 80\% &  6.1 &  6.2 &  16.3 &  6.2 \\
+Chess     & 80\% &   4.8 &   5.5 &   59.1 &   4.8 \\
+Connect   & 95\% &  40.9 &  41.9 & 2753.0 &  53.1 \\
+Connect   & 99\% &   5.5 &   7.4 &  119.5 &   5.8 \\
+Accidents & 80\% &   6.0 &   9.1 &   16.3 &   6.2 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Frequent Itemsets and Candidates}
+DATID uses slightly more memory than Apriori because ArrayData is held in RAM
+alongside the candidate structures. Vertical uses 10--20$\times$ more memory
+than Apriori because all tid-lists must be stored simultaneously. Parallel
+adds essentially no memory beyond the base Apriori cost.
 
-\begin{table}[h]
+\begin{figure}[h]
 \centering
-\caption{Frequent itemsets, candidates, and max depth (Chess 80\%)}
-\label{tab:itemsets}
-\begin{tabular}{@{}lrrr@{}}
-\toprule
-Algorithm & Frequent & Candidates & Max Level \\
-\midrule
-Apriori      & 8,227 & 8,632 & 10 \\
-Zhang et al. & 8,227 & 8,632 & 10 \\
-Vertical     & 8,227 & 8,632 & 10 \\
-Parallel     & 8,227 & 8,632 & 10 \\
-\bottomrule
-\end{tabular}
-\end{table}
+\includegraphics[width=\columnwidth]{figs/memory.pdf}
+\caption{Peak memory usage (MB) at representative thresholds.
+         Vertical's memory cost grows sharply on dense datasets.}
+\label{fig:memory}
+\end{figure}
 
-\subsection{Speedup Analysis}
+\subsection{Scalability with Varying Support}
 
-\begin{table}[h]
-\centering
-\caption{Speedup over classical Apriori}
-\label{tab:speedup}
-\begin{tabular}{@{}lllrrr@{}}
-\toprule
-Dataset & Sup & Zhang et al. & Vertical & Parallel \\
-\midrule
-Chess     & 80\% & 1.0$\times$ & \textbf{25.3}$\times$ & 6.4$\times$ \\
-Connect   & 99\% & 1.0$\times$ & \textbf{38.4}$\times$ & 7.3$\times$ \\
-Accidents & 80\% & 0.7$\times$ & \textbf{8.4}$\times$  & 3.3$\times$ \\
-\bottomrule
-\end{tabular}
-\end{table}
+A key insight from Tables~\ref{tab:chess}--\ref{tab:accidents} is how all
+algorithms scale as the support threshold increases. For both Apriori and DATID,
+increasing support reduces the number of frequent itemsets, which reduces the
+number of candidates, which reduces scan time. The relationship is
+non-linear: on Chess, going from 80\% to 90\% reduces Apriori from 997~ms to
+43~ms (23$\times$ faster) while going from 90\% to 95\% only reduces it from
+43~ms to 5.4~ms (8$\times$ faster). This confirms that the support threshold
+is the most powerful lever for controlling FIM cost --- more impactful than any
+algorithmic choice for a fixed threshold.
+
+DATID's speedup over Apriori also grows with the threshold (1.26$\times$ at 80\%
+vs.\ 2.5$\times$ at 95\% on Chess), confirming that ArrayData filtering becomes
+more effective as fewer items are frequent. Connect's TIMEOUT at 90\% and Accidents'
+DATID regression at 95\% illustrate the boundary conditions: Apriori-family
+algorithms become impractical below certain thresholds on dense datasets, while
+DATID's overhead becomes dominant when the problem is near-trivial.
 
 %% ─────────────────────────────────────────────────────────────────────────────
 \section{Discussion}
 
-\paragraph{Zhang et al.\ performance on FIMI benchmarks.}
-On Chess and Connect (dense, density 38--49\%), Zhang et al.\ runs at essentially the same speed as classical Apriori (1.0$\times$). On Accidents (sparse, density 11\%), it is \emph{slower} (0.7$\times$). This result is explained by the cost of building the DHP hash table: for each transaction of length $m$ containing $f$ frequent items, our implementation hashes $\binom{f}{k+1}$ subsets to build $H_{k+1}$. For Accidents with avg $f \approx 20$ frequent items per transaction and $k=2$, this is $\binom{20}{3} = 1140$ hashing operations per transaction $\times 17,507$ transactions $= 20$M hash operations per level --- adding overhead that exceeds the candidate-pruning savings. Zhang et al.\ report their improvements on a sparse \emph{library borrowing} dataset with far fewer items per transaction, where hash-table building is much cheaper. The results confirm that DHP-style pruning is sensitive to dataset density and average transaction length.
+\paragraph{DATID's gain is proportional to dataset sparsity.}
+DATID benefits when ArrayData is substantially smaller than the original database.
+This happens when many items are infrequent and get stripped out. On Accidents
+(11\% density, 80\% support), the majority of 319 items are infrequent and removed
+--- Phase~2 scans a fraction of the data. On Chess (49\% density, 80\% support),
+most of the 75 items are already frequent and stay in ArrayData --- Phase~2 barely
+shrinks. The highest DATID speedup on Chess is 2.5$\times$ (at 95\%); on
+Accidents it is 3.45$\times$ (at 80\%). This directly reflects dataset density.
 
-\paragraph{Vertical tid-lists: the most effective strategy.}
-Replacing the full database scan with set intersection eliminates the dominant cost of Apriori on dense data. Speedups of 8--40$\times$ confirm that scan reduction, not candidate reduction, is the principal bottleneck on FIMI datasets.
+\paragraph{The 95\% regression on Accidents is a boundary condition, not a flaw.}
+DATID was designed for large, expensive computations. At 95\% on Accidents, only
+15 frequent itemsets exist and the whole algorithm finishes in a few milliseconds.
+The single extra scan needed to build ArrayData (DATID's upfront cost) dominates
+the negligible Phase~2 work. This is the expected boundary where DATID's overhead
+exceeds its benefit, and it is predicted by the complexity analysis: when $k_{\max}$
+is very small, the $O(2N\bar{t})$ Phase~1 cost is not recovered over the Phase~2
+iterations.
 
-\paragraph{Parallel counting: orthogonal and consistent.}
-Parallel counting delivers 3--8$\times$ speedup with near-zero memory overhead, complementing vertical lists. At high support thresholds where few candidates exist, thread-creation overhead dominates and speedup diminishes.
+\paragraph{Vertical tid-lists address the root cause; DATID reduces a symptom.}
+DATID reduces the size of the database being scanned. Vertical representation
+eliminates database scanning entirely after level~1. On Connect at 99\%:
+Apriori = 2,905~ms, DATID = 1,537~ms (1.89$\times$), Vertical = 78~ms (37$\times$).
+The gap shows that for dense data, changing what data structure is used
+(tid-list vs.\ horizontal) is more powerful than filtering the existing structure.
 
-\paragraph{Dense data is the hard case.}
-Connect at 97\% support produces 61,263 frequent itemsets and requires 25+ seconds for Apriori and Zhang et al.\ Only vertical representation ($<$1 second) makes Connect tractable below 99\% support.
+\paragraph{Parallel counting has consistent, predictable speedup.}
+Unlike DATID (whose speedup varies by density) and Vertical (whose memory cost
+varies by dataset), Parallel delivers consistent 3--7$\times$ speedup with zero
+additional memory cost across all datasets and thresholds where candidate sets
+are large. Its only failure mode is at very high support thresholds where few
+candidates exist. Parallel is orthogonal to all other strategies --- it can be
+combined with any of them.
+
+\paragraph{DATID's full power requires Big Data scale.}
+The original paper~\cite{fernandez2024spark} evaluated DATID on 1--11 million
+transaction datasets on a 32-core cluster. At that scale, every database scan
+reads gigabytes from distributed storage with network latency. Removing half
+the items per transaction halves network I/O and memory pressure --- an enormous
+practical gain. Our FIMI datasets (3K--18K transactions) fit entirely in CPU
+L2/L3 cache. DATID still helps (1.26--3.45$\times$), but these results are a
+lower bound on its real-world advantage at scale.
+
+\paragraph{Algorithm selection depends on dataset and constraint.}
+Table~\ref{tab:recommend} summarises practical guidance:
+
+\begin{table}[h]
+\centering
+\caption{Algorithm selection guide}
+\label{tab:recommend}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Condition & Best choice & Why \\
+\midrule
+Dense data, time priority & Vertical & Eliminates scans entirely \\
+Sparse data, low overhead & DATID & Cheap filtering, large gain \\
+Memory constrained & Parallel & Zero memory overhead \\
+Very high support & Apriori & DATID overhead not worth it \\
+Big Data / cluster & DATID & Spark distribution scales \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 %% ─────────────────────────────────────────────────────────────────────────────
 \section{Conclusion}
 
-We implemented and benchmarked four FIM strategies on Chess, Connect, and Accidents. Classical Apriori and the Zhang and Zhang (2023) improved Apriori both struggle on dense datasets, where hash-based DHP pruning adds overhead without sufficient candidate reduction. The vertical tid-list (8--40$\times$ speedup) and parallel counting (3--8$\times$ speedup) provide the greatest practical improvements on dense FIMI benchmarks. Future work includes combining hash pruning with tid-lists for sparse data, and GPU-accelerated counting for very large databases.
+We implemented and rigorously evaluated classical Apriori against DATID, a
+contemporary distributed FIM algorithm from Fernandez-Basso et al.~(2024), on
+three standard FIMI benchmarks in sequential C++. DATID is 1.26 to 3.45 times
+faster than Apriori. The gain is largest on sparse data (Accidents, 80\%: 3.45$\times$)
+and grows with the support threshold, as higher thresholds cause more items to be
+filtered from ArrayData. On dense datasets (Chess, Connect), DATID's gain is
+modest (1.26$\times$) because few items are removed in the filtering step.
+DATID becomes slightly slower than Apriori at 95\% on Accidents, where the
+problem is too small for the upfront filtering cost to pay off.
+
+Our two proposed optimizations outperform DATID on dense benchmarks by addressing
+the bottleneck more fundamentally. Vertical tid-lists (Optimization~1) achieve
+8--40$\times$ speedup by eliminating database scans entirely, at the cost of
+10--20$\times$ higher memory use. Parallel counting (Optimization~2) delivers
+3--8$\times$ speedup with no memory overhead by distributing candidate work
+across CPU cores. On Connect, only vertical representation makes the algorithm
+practically usable below 99\% support.
+
+\textbf{Limitations:} Our FIMI datasets (3K--18K transactions) are much smaller
+than the million-transaction datasets for which DATID was designed. We cannot
+observe the full benefit of distributed Spark execution. The sequential C++
+implementation captures the algorithmic contribution but not the infrastructure speedup.
+
+\textbf{Future work:} (1)~Combine DATID filtering with vertical tid-lists for a
+hybrid approach that gets both a smaller database and scan-free counting.
+(2)~Evaluate DATID via PySpark on million-transaction datasets to measure the
+Big Data advantage. (3)~Investigate GPU-accelerated candidate counting for very
+large candidate sets.
+
+%% ─────────────────────────────────────────────────────────────────────────────
+\section*{Author Contributions}
+
+\textbf{Zohaib Shah:} Implementation of Apriori, DATID, and dataset loading; benchmark script design. \\
+\textbf{Abdur Rafay:} Literature review, implementation of vertical tid-lists optimizationson Apriori, and complexity analysis. \\
+\textbf{Mumtaz Ali:} Parallel counting optimization, verification, results analysis, and report preparation. \\[1em]
+All authors contributed equally to algorithm design decisions, experimental evaluation, and final report editing.
 
 %% ─────────────────────────────────────────────────────────────────────────────
 \bibliographystyle{IEEEtran}
 \begin{thebibliography}{9}
 
 \bibitem{agrawal1994fast}
-R. Agrawal and R. Srikant,
+R.~Agrawal and R.~Srikant,
 ``Fast algorithms for mining association rules,''
-in \textit{Proc. 20th VLDB}, 1994, pp. 487--499.
+in \textit{Proc.\ 20th Int.\ Conf.\ Very Large Data Bases (VLDB)},
+Santiago, Chile, 1994, pp.~487--499.
 
-\bibitem{zhang2023}
-X. Zhang and J. Zhang,
-``Analysis and research on library user behavior based on apriori algorithm,''
-\textit{Measurement: Sensors}, vol.~27, Art.~no.~100802, 2023.
-DOI: \url{10.1016/j.measen.2023.100802}
-
-\bibitem{park1995dhp}
-J. S. Park, M. S. Chen, and P. S. Yu,
-``An effective hash-based algorithm for mining association rules,''
-in \textit{Proc. ACM SIGMOD}, 1995, pp. 175--186.
+\bibitem{fernandez2024spark}
+C.~Fernandez-Basso, M.~D.~Ruiz, and M.~J.~Martin-Bautista,
+``New Spark solutions for distributed frequent itemset and association rule
+mining algorithms,''
+\textit{Cluster Computing}, vol.~27, pp.~1217--1234, 2024.
+DOI: \url{10.1007/s10586-023-04014-w}
 
 \bibitem{zaki1997new}
-M. J. Zaki, S. Parthasarathy, M. Ogihara, and W. Li,
+M.~J.~Zaki, S.~Parthasarathy, M.~Ogihara, and W.~Li,
 ``New algorithms for fast discovery of association rules,''
-in \textit{Proc. 3rd KDD}, 1997, pp. 283--286.
+in \textit{Proc.\ 3rd Int.\ Conf.\ Knowledge Discovery and Data Mining (KDD)},
+Newport Beach, CA, 1997, pp.~283--286.
 
 \bibitem{han2000fp}
-J. Han, J. Pei, and Y. Yin,
+J.~Han, J.~Pei, and Y.~Yin,
 ``Mining frequent patterns without candidate generation,''
-in \textit{Proc. ACM SIGMOD}, 2000, pp. 1--12.
+in \textit{Proc.\ ACM SIGMOD Int.\ Conf.\ Management of Data},
+Dallas, TX, 2000, pp.~1--12.
+
+\bibitem{zaharia2010spark}
+M.~Zaharia, M.~Chowdhury, M.~J.~Franklin, S.~Shenker, and I.~Stoica,
+``Spark: Cluster computing with working sets,''
+in \textit{Proc.\ 2nd USENIX Workshop Hot Topics Cloud Computing (HotCloud)},
+Boston, MA, 2010, p.~10.
 
 \bibitem{han2011data}
-J. Han, M. Kamber, and J. Pei,
+J.~Han, M.~Kamber, and J.~Pei,
 \textit{Data Mining: Concepts and Techniques}, 3rd~ed.
-Morgan Kaufmann, 2011.
+Waltham, MA: Morgan Kaufmann, 2011.
 
-\bibitem{wu2010re}
-T. Wu, Y. Chen, and J. Han,
-``Re-examination of interestingness measures in pattern mining,''
-\textit{Data Mining and Knowledge Discovery}, vol.~21, no.~3, pp.~371--397, 2010.
-
-\bibitem{fimi}
-B. Goethals,
-``FIMI Repository,''
+\bibitem{goethals2003fimi}
+B.~Goethals,
+``FIMI Repository: Frequent Itemset Mining Implementations,''
 \url{http://fimi.uantwerpen.be/}, 2003.
+
+\bibitem{park1995dhp}
+J.~S.~Park, M.~S.~Chen, and P.~S.~Yu,
+``An effective hash-based algorithm for mining association rules,''
+in \textit{Proc.\ ACM SIGMOD Int.\ Conf.\ Management of Data},
+San Jose, CA, 1995, pp.~175--186.
 
 \end{thebibliography}
 

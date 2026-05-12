@@ -1,7 +1,7 @@
 #include "apriori.h"
+#include "datid.h"
 #include "dataset.h"
 #include "metrics.h"
-#include "zhang_apriori.h"
 #include "apriori_vertical.h"
 #include "apriori_parallel.h"
 
@@ -13,8 +13,8 @@ namespace {
 
 void usage(const char* prog) {
     std::cerr << "usage: " << prog << " <algorithm> <dataset.dat> <min_sup_ratio> [extra]\n"
-              << "  algorithm: apriori | zhang | vertical | parallel\n"
-              << "  min_sup_ratio: float in (0, 1], e.g. 0.30\n"
+              << "  algorithm: apriori | datid | vertical | parallel\n"
+              << "  min_sup_ratio: float in (0, 1], e.g. 0.80\n"
               << "  extra (parallel only): num_threads (default = hw concurrency)\n";
 }
 
@@ -45,8 +45,8 @@ int main(int argc, char** argv) {
     if (algo == "apriori") {
         auto r = fim::apriori(db, sup);
         freq = r.frequent.size(); cand = r.total_candidates; lvl = r.max_level;
-    } else if (algo == "zhang") {
-        auto r = fim::zhang_apriori(db, sup);
+    } else if (algo == "datid") {
+        auto r = fim::datid(db, sup);
         freq = r.frequent.size(); cand = r.total_candidates; lvl = r.max_level;
     } else if (algo == "vertical") {
         auto r = fim::apriori_vertical(db, sup);

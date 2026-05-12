@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full benchmark: apriori | zhang | vertical | parallel
+# Benchmark: apriori vs datid (DATID from Fernandez-Basso et al., Cluster Computing 2024)
 # 3 reps per (algo, dataset, sup), output to results/results.csv
 set -euo pipefail
 
@@ -11,14 +11,17 @@ RESULTS="$ROOT/results"
 mkdir -p "$RESULTS"
 
 REPS=3
-TIMEOUT_SEC=120
+TIMEOUT_SEC=300
 OUT="$RESULTS/results.csv"
 
+# Support thresholds per dataset.
+# Connect is extremely dense — 80% produces exponential candidates and
+# will timeout; we use 90/95/99 for it to keep runtimes meaningful.
 sup_for() {
     case "$1" in
-        chess)     echo "0.70 0.75 0.80 0.85 0.90" ;;
-        connect)   echo "0.97 0.98 0.99" ;;
-        accidents) echo "0.60 0.70 0.80 0.90 0.95" ;;
+        chess)     echo "0.80 0.90 0.95" ;;
+        connect)   echo "0.90 0.95 0.99" ;;
+        accidents) echo "0.80 0.90 0.95" ;;
     esac
 }
 
@@ -28,15 +31,12 @@ for ds in chess connect accidents; do
     DAT="$DATA/$ds.dat"
     [ -f "$DAT" ] || { echo "[skip] $DAT not found"; continue; }
 
-    for algo in apriori zhang vertical parallel; do
+    for algo in apriori datid; do
         for sup in $(sup_for "$ds"); do
             for run in 1 2 3; do
-                extra=""
-                [ "$algo" = "parallel" ] && extra="0"
-
                 TMPFILE=$(mktemp)
                 set +e
-                timeout "$TIMEOUT_SEC" "$BIN" "$algo" "$DAT" "$sup" $extra \
+                timeout "$TIMEOUT_SEC" "$BIN" "$algo" "$DAT" "$sup" \
                     2>/dev/null > "$TMPFILE"
                 RET=$?
                 set -e
